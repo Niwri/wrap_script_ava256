@@ -375,7 +375,14 @@ def _build_propagated_target_correspondence(
     target_points: list[dict[str, float]] = [{"x": 0.0, "y": 0.0, "z": 0.0} for _ in pot_rows]
     missing_indices: list[int] = []
     extra_kp = inner_lip_landmarks.index_to_keypoint3d_id()  # opt-in inner-lip rows (keypoints_3d every frame, gated on it)
+    drop_rows = {int(x) for x in os.environ.get('AVA256_DROP_ROWS', '').replace(',', ' ').split()}   # experiment: leave these correspondence rows out of the wrap
+    # Default: keypoint 51 (right upper-lash outer end, vertex 2447) is not a wrap target. Standard row 35 (kp 59, vertex 2437, 1.1 mm away, kept on purpose) already anchors that
+    # corner; pinning both to different targets folds the right upper lid (dihedral ~167 deg vs ~100 in production). Row indices stay put (packs unaffected). Set AVA256_DROP_KEYPOINTS= (empty) to disable.
+    drop_kp = {int(x) for x in os.environ.get('AVA256_DROP_KEYPOINTS', '51').replace(',', ' ').split()}
     for idx in range(len(pot_rows)):
+        if idx in drop_rows or landmark_map.keypoints_3d_id_for_index(idx) in drop_kp:
+            missing_indices.append(idx)
+            continue
         if idx in extra_kp:
             if extra_kp[idx] not in kp_by_id:
                 missing_indices.append(idx)
