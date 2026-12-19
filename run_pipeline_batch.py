@@ -44,6 +44,7 @@ PIPELINE_SCRIPT = SCRIPT_DIR / "run_pipeline.py"
 sys.path.insert(0, str(SCRIPT_DIR))
 
 from label_tracker_ava256 import Ava256LabelTracker, ensure_label_tracker_file
+from landmark_store import LandmarkStore
 
 DEFAULTS = {
     "ava256_data_root": Path("/scratch/thirty/irwinngo/ava-256"),
@@ -78,6 +79,8 @@ DEFAULTS = {
     # point_overlay.py's post-capture landmark point-overlay video
     # (<capture>_<camera>.mp4) -- same default as point_overlay.DEFAULT_OUTPUT_ROOT.
     "point_overlay_root": Path("/scratch/ondemand32/irwinngo/point_overlay_renders_ava256"),
+    # render_mesh_overlay.py's post-capture wrapped-mesh-on-photo video (<capture>.mp4).
+    "mesh_overlay_root": Path("/scratch/niwri/mesh_overlay_renders_ava256"),
     # FaceView's Ava-256 tab archives each capture's reviewed frame labels here
     # on Done: <capture>.csv with FRAME_ID,STATUS (Valid / Invalid / Rerun).
     "frame_label_path": Path("/scratch/ondemand32/irwinngo/ava256-labels"),
@@ -97,6 +100,11 @@ class CaptureResult:
     frames_failed: int = 0
     frames_skipped_no_landmarks: int = 0
     skipped: bool = False  # no face mask yet -- not a failure, left for propagation
+
+
+# Captures whose wrap failed earlier in this (--poll) run: their status stays "unreviewed",
+# so they would otherwise be retried every sweep. Restart to retry.
+FAILED_THIS_RUN: set[str] = set()
 
 
 def discover_unreviewed_captures(ava256_data_root: Path, label_tracker_path: Path) -> list[str]:
@@ -231,10 +239,10 @@ def process_capture(
         segments = {seg: frames[: args.max_frames_per_segment] for seg, frames in segments.items()}
     frame_ids = [fid for frames in segments.values() for fid in frames if fid != neutral_frame_id]
 
-    capture_landmark_dir = ava256_landmark_root / capture_id
+    landmark_frames = LandmarkStore(ava256_landmark_root, capture_id)
     for frame_id in frame_ids:
         result.frames_total += 1
-        if not next(capture_landmark_dir.glob(f"*_{frame_id}.json"), None):
+        if not landmark_frames.has_frame(frame_id):
             result.frames_skipped_no_landmarks += 1
             continue
         ok = _run_pipeline_once(capture_id, frame_id, root_flags, log_dir, gpu_id, dry_run)
@@ -282,12 +290,12 @@ def rerun_capture_frames(
             return CaptureResult(capture_id, passed=False, frames_total=1, frames_failed=1)
         result.frames_wrapped += 1
 
-    capture_landmark_dir = Path(args.ava256_landmark_root) / capture_id
+    landmark_frames = LandmarkStore(Path(args.ava256_landmark_root), capture_id)
     for frame_id in rerun:
         if frame_id == neutral_frame_id:
             continue
         result.frames_total += 1
-        if not next(capture_landmark_dir.glob(f"*_{frame_id}.json"), None):
+        if not landmark_frames.has_frame(frame_id):
             result.frames_skipped_no_landmarks += 1
             continue
         if _run_pipeline_once(capture_id, frame_id, root_flags, log_dir, gpu_id, dry_run):
@@ -353,6 +361,78 @@ def render_capture_keyline_video(capture_id: str, args) -> None:
     )
 
 
+def render_capture_line_video(capture_id: str, args) -> None:
+    """FaceView's line render overlay (render_capture_line_video.py): front | left | right
+    keyline panels, <line_renders_root>/<capture>.mp4 + .csv for the Ava-256 tab."""
+    import render_capture_line_video as rclv
+
+    if rclv.render_capture(capture_id, force=True, wraps_root=Path(args.ava256_output_root),
+                           data_root=Path(args.ava256_data_root), output_root=Path(args.line_renders_root),
+                           labels_root=Path(args.frame_label_path),
+                           label_tracker_path=Path(args.label_tracker_path)) != 0:
+        raise RuntimeError("render_capture_line_video.py reported a failure")
+    if not (Path(args.line_renders_root) / f"{capture_id}.mp4").exists():
+        raise RuntimeError("no line render written (see its SKIP message above)")
+
+
+def render_capture_mesh_overlay_video(capture_id: str, args) -> None:
+    """The wrapped mesh shaded over the point-overlay video's camera (render_mesh_overlay.py)."""
+    import mesh_utils
+    import neutral_frame as neutral_frame_module
+    import point_overlay
+    import render_mesh_overlay
+    import render_wrapped_landmarks
+
+    roots = dict(
+        ava256_data_root=Path(args.ava256_data_root),
+        ava256_output_root=Path(args.ava256_output_root),
+        ava256_landmark_root=Path(args.ava256_landmark_root),
+    )
+    actor_dir = mesh_utils.resolve_capture_dir(roots["ava256_data_root"], capture_id)
+    neutral = neutral_frame_module.resolve_neutral_frame(capture_id, actor_dir, roots["ava256_landmark_root"])
+    camera_id = point_overlay.front_camera_id(capture_id, **roots)
+    frame_ids = render_wrapped_landmarks.list_wrapped_frames_in_capture_order(
+        actor_dir, roots["ava256_output_root"], capture_id, neutral_frame_id=neutral["frame_id"],
+    )
+    if render_mesh_overlay.render_mesh_overlay_video(
+            capture_id, frame_ids, camera_id, ava256_data_root=roots["ava256_data_root"],
+            ava256_output_root=roots["ava256_output_root"], output_root=Path(args.mesh_overlay_root)) is None:
+        raise RuntimeError("no frame could be rendered")
+
+
+def render_capture_review_videos(capture_id: str, args) -> bool:
+    """The three FaceView review renders of a capture -- line render overlay, landmark
+    error (point overlay) and wrapped mesh overlay -- then, if all three were written,
+    the capture's camera image zips are deleted (they are re-downloaded on demand,
+    see ava256_remote.py). Returns whether all three renders succeeded."""
+    import ava256_remote
+    import mesh_utils
+
+    ok = True
+    for label, render in (("line render overlay", render_capture_line_video),
+                          ("landmark error (point overlay)", render_capture_point_overlay_video),
+                          ("wrapped mesh overlay", render_capture_mesh_overlay_video)):
+        try:
+            render(capture_id, args)
+        except Exception as exc:  # noqa: BLE001 -- a video-render failure shouldn't fail the whole sweep
+            print(f"WARNING: {label} video failed for {capture_id}: {exc}")
+            ok = False
+    if args.keep_images:
+        return ok
+    if not ok:
+        print(f"NOTE: keeping {capture_id}'s camera zips -- not every review render succeeded")
+        return ok
+    actor_dir = mesh_utils.resolve_capture_dir(Path(args.ava256_data_root), capture_id)
+    count, freed = ava256_remote.delete_camera_zips(actor_dir)
+    print(f"{capture_id}: renders done, deleted {count} camera zip(s) ({freed / 1e9:.1f} GB)")
+    import neutral_frame as neutral_frame_module
+    neutral = neutral_frame_module.resolve_neutral_frame(capture_id, actor_dir, Path(args.ava256_landmark_root))
+    count, freed = ava256_remote.delete_extracted_decoder(actor_dir, keep_frame_ids=[neutral["frame_id"]])
+    print(f"{capture_id}: deleted {count} extracted kinematic_tracking/head_pose/keypoints_3d file(s) "
+          f"({freed / 1e9:.1f} GB); re-downloaded on demand")
+    return ok
+
+
 def render_capture_point_overlay_video(capture_id: str, args) -> None:
     """Post-capture step next to render_capture_keyline_video(): one
     landmark point-overlay video (annotated vs. wrapped-mesh landmarks, see
@@ -370,12 +450,13 @@ def render_capture_point_overlay_video(capture_id: str, args) -> None:
     )
     actor_dir = mesh_utils.resolve_capture_dir(roots["ava256_data_root"], capture_id)
     neutral = neutral_frame_module.resolve_neutral_frame(capture_id, actor_dir, roots["ava256_landmark_root"])
-    camera_id = point_overlay.front_camera_id(capture_id, **roots)
     frame_ids = render_wrapped_landmarks.list_wrapped_frames_in_capture_order(
         actor_dir, roots["ava256_output_root"], capture_id, neutral_frame_id=neutral["frame_id"],
     )
-    point_overlay.render_point_overlay_video(capture_id, frame_ids, camera_id, **roots,
-                                             output_root=Path(args.point_overlay_root))
+    # Same front | left | right cameras as the line render overlay.
+    if point_overlay.render_point_overlay_panels_video(capture_id, frame_ids, **roots,
+                                                       output_root=Path(args.point_overlay_root)) is None:
+        raise RuntimeError("no frame could be rendered")
 
 
 def run_sweep(args, root_flags: list[str]) -> tuple[int, int, int, int, int]:
@@ -385,6 +466,8 @@ def run_sweep(args, root_flags: list[str]) -> tuple[int, int, int, int, int]:
         captures = discover_rerun_captures(Path(args.frame_label_path))
     else:
         captures = discover_unreviewed_captures(Path(args.ava256_data_root), Path(args.label_tracker_path))
+        if args.poll:
+            captures = [c for c in captures if c not in FAILED_THIS_RUN]
 
     if not captures:
         print("No captures to process.")
@@ -410,16 +493,10 @@ def run_sweep(args, root_flags: list[str]) -> tuple[int, int, int, int, int]:
             if result.passed:
                 passed += 1
                 if not args.no_video and not args.dry_run:
-                    try:
-                        render_capture_keyline_video(result.capture_id, args)
-                    except Exception as exc:  # noqa: BLE001 -- a video-render failure shouldn't fail the whole sweep
-                        print(f"WARNING: keyline video failed for {result.capture_id}: {exc}")
-                    try:
-                        render_capture_point_overlay_video(result.capture_id, args)
-                    except Exception as exc:  # noqa: BLE001 -- same policy as the keyline video
-                        print(f"WARNING: point overlay video failed for {result.capture_id}: {exc}")
+                    render_capture_review_videos(result.capture_id, args)
             elif not result.skipped:
                 failed += 1
+                FAILED_THIS_RUN.add(result.capture_id)
     return passed, failed, frames_wrapped, frames_failed, frames_skipped
 
 
@@ -450,6 +527,14 @@ def main() -> int:
                          help="Output directory for the per-capture keyline video (Ava-256's own LINE_RENDERS_ROOT)")
     parser.add_argument("--point-overlay-root", default=str(DEFAULTS["point_overlay_root"]),
                          help="Output directory for the per-capture landmark point-overlay video (point_overlay.py)")
+    parser.add_argument("--rewrap-error-px", type=float, default=12.0,
+                        help="Per wrapped frame: drop landmarks whose annotated-vs-wrapped-mesh pixel error exceeds "
+                             "this and rewrap without them (default 4; 0 disables)")
+    parser.add_argument("--mesh-overlay-root", default=str(DEFAULTS["mesh_overlay_root"]),
+                        help="render_mesh_overlay.py's wrapped-mesh-on-photo video, <capture>.mp4")
+    parser.add_argument("--keep-images", action="store_true",
+                        help="Keep each capture's camera image zips after its review renders "
+                             "(default: delete them to save space; they are re-downloaded on demand)")
     parser.add_argument("--no-video", action="store_true",
                          help="Skip the automatic post-capture keyline video render (batch wrapping only)")
     parser.add_argument("--parallel", type=int, default=1)
@@ -500,6 +585,7 @@ def main() -> int:
         "--blendshape-root", args.blendshape_root,
         "--facescape-run-pipeline-path", args.facescape_run_pipeline_path,
     ]
+    root_flags += ["--rewrap-error-px", str(args.rewrap_error_px)]
     if args.no_face_ray_masking:
         root_flags.append("--no-face-ray-masking")
     if args.force or args.rerun_only:  # Rerun frames are already wrapped

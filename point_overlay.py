@@ -191,33 +191,50 @@ def render_point_overlay_image(
     if image is None:
         image = camera_utils.load_image(actor_dir, camera_id, frame_id)
 
-    pot_rows = _load_pot_rows()
-    verts_world, faces = rwl.load_wrapped_mesh_world(ava256_output_root, capture_id, frame_id)
-    used = [i for i in landmark_map.used_landmark_indices(len(pot_rows)) if i < len(pot_rows)]
-    mesh_xyz = np.array([mesh_utils.pot_row_world_xyz(verts_world, faces, pot_rows[i]) for i in used])
-    mesh_px = dict(zip(used, camera_utils.project_points(mesh_xyz, K, Rt)))
-
-    # Same target sources as run_pipeline._build_propagated_target_correspondence():
-    # eyelid/lip indices from keypoints_3d (dropped when keypoints_3d lacks them),
-    # every other index from the propagated <group>_<frame>.json files.
-    eyelid_lip = set(landmark_map.AVA256_STANDARD_INDEX_REGION_GROUPS["eyelid_lip"])
-    used_set = set(used)
-    xyz_by_index: dict[int, np.ndarray] = {
-        p["index"]: np.array([p["x"], p["y"], p["z"]], dtype=np.float64)
-        for p in rwl.load_frame_points(ava256_landmark_root, capture_id, frame_id)
-        if p["index"] in used_set and p["index"] not in eyelid_lip
-    }
-    kp_by_id = mesh_utils.keypoints_3d_by_id(actor_dir, frame_id)
-    for idx in eyelid_lip & used_set:
-        kp_id = landmark_map.STANDARD_INDEX_TO_KEYPOINT3D_ID.get(idx)
-        if kp_id is not None and kp_id in kp_by_id:
-            xyz_by_index[idx] = np.asarray(kp_by_id[kp_id], dtype=np.float64)
+    mesh_world, annotated_world = landmark_world_points(
+        capture_id, frame_id, actor_dir=actor_dir, ava256_output_root=ava256_output_root,
+        ava256_landmark_root=ava256_landmark_root,
+    )
+    mesh_px = {i: p for i, p in zip(mesh_world, camera_utils.project_points(np.stack(list(mesh_world.values())), K, Rt))} \
+        if mesh_world else {}
     annotated: dict[int, np.ndarray] = {}
-    if xyz_by_index:
-        indices = list(xyz_by_index)
-        annotated = dict(zip(indices, camera_utils.project_points(np.stack([xyz_by_index[i] for i in indices]), K, Rt)))
+    if annotated_world:
+        indices = list(annotated_world)
+        annotated = dict(zip(indices, camera_utils.project_points(np.stack([annotated_world[i] for i in indices]), K, Rt)))
 
     return draw_point_overlay(image, annotated, mesh_px)
+
+
+def landmark_world_points(
+    capture_id: str, frame_id: str, *, actor_dir: Path, ava256_output_root: Path, ava256_landmark_root: Path,
+) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray]]:
+    """({index: wrapped-mesh landmark xyz}, {index: annotated xyz}) in world space for one wrapped
+    frame -- the two point sets the overlay compares (and landmark_error_filter measures)."""
+    pot_rows = _load_pot_rows()
+    verts_world, faces = rwl.load_wrapped_mesh_world(ava256_output_root, capture_id, frame_id)
+    frame_points = rwl.load_frame_points(ava256_landmark_root, capture_id, frame_id)
+    # Plus the labeled ear tops (2/9) on captures where propagation tracked them.
+    ear_tops = {p["index"] for p in frame_points} & set(landmark_map.EAR_TOP_INDICES)
+    used = sorted(i for i in set(landmark_map.used_landmark_indices(len(pot_rows))) | ear_tops if i < len(pot_rows))
+    mesh_world = {i: np.asarray(mesh_utils.pot_row_world_xyz(verts_world, faces, pot_rows[i]), dtype=np.float64)
+                  for i in used}
+
+    # Same target sources as run_pipeline._build_propagated_target_correspondence():
+    # eyelid/lip indices and the chin from keypoints_3d (dropped when keypoints_3d lacks them),
+    # every other index from the propagated <group>_<frame>.json files.
+    direct = landmark_map.keypoints_3d_direct_indices()
+    used_set = set(used)
+    annotated_world: dict[int, np.ndarray] = {
+        p["index"]: np.array([p["x"], p["y"], p["z"]], dtype=np.float64)
+        for p in frame_points
+        if p["index"] in used_set and p["index"] not in direct
+    }
+    kp_by_id = mesh_utils.keypoints_3d_by_id(actor_dir, frame_id)
+    for idx in direct & used_set:
+        kp_id = landmark_map.keypoints_3d_id_for_index(idx)
+        if kp_id is not None and kp_id in kp_by_id:
+            annotated_world[idx] = np.asarray(kp_by_id[kp_id], dtype=np.float64)
+    return mesh_world, annotated_world
 
 
 def render_point_overlay_frame(
@@ -277,6 +294,73 @@ def render_point_overlay_video(
         return None
     rwl.finalize_mp4(temp_output_path, output_path)
     print(f"{capture_id}/{camera_id}: wrote {written}-frame point overlay video -> {output_path}")
+    return output_path
+
+
+def render_point_overlay_panels_video(
+    capture_id: str, frame_ids: list[str], *,
+    ava256_data_root: Path, ava256_output_root: Path, ava256_landmark_root: Path, output_root: Path = DEFAULT_OUTPUT_ROOT,
+    fps: float = rwl.DEFAULT_KEYLINE_VIDEO_FPS,
+) -> Path | None:
+    """The point overlay on the line render's front | left | right cameras
+    (render_capture_line_video.choose_panels / compose_row), one video frame per wrapped
+    frame -> <output_root>/<capture>_panels.mp4."""
+    import render_capture_line_video as rclv
+
+    output_root = Path(output_root)
+    output_root.mkdir(parents=True, exist_ok=True)
+    output_path = output_root / f"{capture_id}_panels.mp4"
+    temp_output_path = output_path.with_name(f"{output_path.stem}_tmp.mp4")
+    actor_dir = mesh_utils.resolve_capture_dir(ava256_data_root, capture_id)
+    if not frame_ids:
+        return None
+    verts_world, faces = rwl.load_wrapped_mesh_world(ava256_output_root, capture_id, frame_ids[0])
+    panels = rclv.choose_panels(capture_id, actor_dir, verts_world, faces)
+    print(f"{capture_id}: point overlay panels {[c or '-' for c, _ in panels]}")
+
+    writer: cv2.VideoWriter | None = None
+    size: tuple[int, int] | None = None
+    written = 0
+    try:
+        for frame_id in frame_ids:
+            tiles = []
+            for (cid, view), (want_id, _view) in zip(panels, rclv.PANEL_CAMERAS):
+                if cid is None:
+                    tiles.append(None)
+                    continue
+                try:
+                    image = camera_utils.load_image(actor_dir, cid, frame_id)
+                    rendered, _err = render_point_overlay_image(
+                        capture_id, frame_id, cid, image=image, ava256_data_root=ava256_data_root,
+                        ava256_output_root=ava256_output_root, ava256_landmark_root=ava256_landmark_root,
+                    )
+                except (KeyError, FileNotFoundError, OSError, ValueError) as exc:
+                    print(f"  frame {frame_id}: cam {cid} ({exc}) -- placeholder panel")
+                    tiles.append(None)
+                    continue
+                tiles.append((rendered, rclv.panel_label(cid, view, want_id)))
+            frame = rclv.compose_row(tiles)
+            if frame is None:
+                print(f"  skip frame {frame_id}: no camera has an image for it")
+                continue
+            if writer is None:
+                size = (frame.shape[1], frame.shape[0])
+                writer = cv2.VideoWriter(str(temp_output_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, size)
+            elif (frame.shape[1], frame.shape[0]) != size:
+                frame = cv2.resize(frame, size)
+            rclv.burn_label(frame, f"#{written + 1}  {frame_id}")
+            writer.write(frame)
+            written += 1
+    finally:
+        if writer is not None:
+            writer.release()
+
+    if written == 0:
+        temp_output_path.unlink(missing_ok=True)
+        print(f"No usable frames for {capture_id} point overlay panels video -- nothing written")
+        return None
+    rwl.finalize_mp4(temp_output_path, output_path)
+    print(f"{capture_id}: wrote {written}-frame point overlay panels video -> {output_path}")
     return output_path
 
 

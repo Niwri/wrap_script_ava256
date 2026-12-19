@@ -40,6 +40,7 @@ import argparse
 import csv
 import fcntl
 import json
+import os
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
@@ -54,20 +55,27 @@ sys.path.insert(0, str(SCRIPT_DIR))
 import camera_classify  # noqa: E402
 import camera_utils  # noqa: E402
 import dynamic_transform  # noqa: E402
+import landmark_error_filter  # noqa: E402
 import landmark_map  # noqa: E402
 import mesh_utils  # noqa: E402
 from render_capture_line_video import EAR_INDICES, NOSE_TIP_INDEX  # noqa: E402
 
-WRAPS_ROOT = Path("/scratch/ondemand32/irwinngo/ava256_killarney_hz")
-DATA_ROOT = Path("/scratch/thirty/irwinngo/ava-256")
-REVIEW_ROOT = Path("/scratch/ondemand32/irwinngo/line_renders_ava256")  # <capture>.csv, FaceView's line_renders_ava256_root
+# Roots come from .env (run_wrapping_batch.sh's variables); a variable set in the shell wins.
+WRAPS_ROOT = Path(os.environ.get("AVA256_OUTPUT_ROOT", "/scratch/niwri/ava_256_output"))
+DATA_ROOT = Path(os.environ.get("AVA256_DATA_ROOT", "/scratch/niwri/ava-256"))
+LANDMARK_ROOT = Path(os.environ.get("AVA256_LANDMARK_ROOT", "/scratch/niwri/landmarks_ava-256"))
+REVIEW_ROOT = Path(os.environ.get("LINE_RENDERS_ROOT", "/scratch/niwri/line_renders_ava256"))  # <capture>.csv, FaceView's line_renders_ava256_root
 ERRORS_DIR = REVIEW_ROOT / "skin_errors"
 LOCK_DIR = REVIEW_ROOT / ".locks"  # same per-capture lock as FaceView's services/ava256_labels.py
 DEFAULT_THRESHOLD_PX = 4.0
 DEFAULT_CHIN_THRESHOLD_PX = 20.0
+DEFAULT_WITH_DROPPED_THRESHOLD_PX = 20.0  # px_with_dropped: catches frames whose wrap discarded many landmarks (px alone only sees the survivors)
+FROM_SAVED = False  # --from-saved: reuse skin_errors/<capture>.json instead of re-measuring
+WITH_DROPPED_THRESHOLD_PX = DEFAULT_WITH_DROPPED_THRESHOLD_PX
 CHIN_INDEX = 50  # standard chin landmark
 CHIN_KEYPOINT3D_ID = landmark_map.STANDARD_INDEX_TO_KEYPOINT3D_ID[CHIN_INDEX]
 NUM_STANDARD_LANDMARKS = 74
+ERROR_ROOTS = dict(ava256_data_root=DATA_ROOT, ava256_output_root=WRAPS_ROOT, ava256_landmark_root=LANDMARK_ROOT)
 
 
 @contextmanager
@@ -113,61 +121,99 @@ def frontal_camera(actor_dir: Path, verts_world: np.ndarray, faces: np.ndarray, 
     return cam, *params[cam]
 
 
-def chin_error(actor_dir: Path, frame_id: str, V: np.ndarray, F: np.ndarray, pot_rows: dict, params: dict,
-               K: np.ndarray, Rt: np.ndarray) -> float | None:
-    """Pixels between the wrap's chin and the frame's keypoints_3d chin (None if keypoints_3d has no chin)."""
-    kp = mesh_utils.keypoints_3d_by_id(actor_dir, frame_id).get(CHIN_KEYPOINT3D_ID)
-    if kp is None:
-        return None
-    wrap_chin = dynamic_transform.untransform(mesh_utils.pot_row_world_xyz(V, F, pot_rows[CHIN_INDEX])[None], params)
-    uv = camera_utils.project_points(np.vstack([wrap_chin, np.asarray(kp, dtype=np.float64)[None]]), K, Rt)
-    return float(np.linalg.norm(uv[0] - uv[1]))
-
-
-def frame_error(frame_dir: Path, params: dict, K: np.ndarray, Rt: np.ndarray, actor_dir: Path, pot_rows: dict) -> dict | None:
-    target = json.loads((frame_dir / "target_correspondence_filtered.json").read_text())
-    neutral = json.loads((frame_dir / "neutral_correspondence_filtered.json").read_text())
-    full = json.loads((frame_dir / "target_correspondence.json").read_text())
-    kept = [i for i, p in enumerate(full) if any(float(v) != 0.0 for v in p.values())]
-    if not (len(target) == len(neutral) == len(kept)):
-        raise ValueError(f"correspondence files don't line up ({len(target)}/{len(neutral)}/{len(kept)})")
-    skin = [j for j, i in enumerate(kept) if i >= NUM_STANDARD_LANDMARKS]
-    mesh = trimesh.load(str(frame_dir / "wrapped_mesh.obj"), process=False)
-    V, F = np.asarray(mesh.vertices, dtype=np.float64), np.asarray(mesh.faces)
-    chin = chin_error(actor_dir, frame_dir.name, V, F, pot_rows, params, K, Rt)
-    out = {} if chin is None else {"chin_px": round(chin, 3)}
+def frame_error(capture_id: str, frame_id: str) -> dict | None:
+    """Per-frame errors of the wrapped frame against the annotated landmarks, from
+    landmark_error_filter.landmark_errors_px (pixel distance, averaged over each landmark's facing
+    cameras; the same measure run_pipeline.py's drop-and-rewrap pass uses -- it needs the camera
+    calibration only, no images and no keypoints_3d download). The wrap's own correspondence files
+    can't be used for this any more: the drop/rewrap and SAM filters remove rows from them, so they no
+    longer line up with target_correspondence.json.
+      px      mean error over the skin landmarks (index >= 74) the final wrap was asked to hit -- i.e. not the
+              ones run_pipeline.py's rewrap pass dropped (those are >4 px by definition, so counting them
+              would flag nearly every frame; px_with_dropped has them in)
+      chin_px the chin (standard landmark 50) -- annotated from keypoints_3d
+      dropped how many landmarks run_pipeline.py's rewrap pass had dropped (landmark_error_filter.json)"""
+    errors = landmark_error_filter.landmark_errors_px(capture_id, frame_id, **ERROR_ROOTS)
+    dropped: set[int] = set()
+    in_wrap: set[int] | None = None
+    try:
+        record = json.loads((WRAPS_ROOT / capture_id / frame_id / "landmark_error_filter.json").read_text())
+        dropped = {int(i) for i in record["dropped"]}
+        in_wrap = {int(i) for i in record["errors_px"]} - dropped  # what the final wrap was actually asked to hit
+    except (OSError, KeyError, ValueError):
+        pass
+    measured = {i: e for i, e in errors.items() if in_wrap is None or i in in_wrap}
+    skin = [e for i, e in measured.items() if i >= NUM_STANDARD_LANDMARKS]
+    skin_all = [e for i, e in errors.items() if i >= NUM_STANDARD_LANDMARKS]
+    out: dict = {}
+    if CHIN_INDEX in errors:
+        if in_wrap is None or CHIN_INDEX in in_wrap:
+            out["chin_px"] = round(float(errors[CHIN_INDEX]), 3)
+        else:
+            out["chin_excluded"] = True  # the filters kept the chin out of the wrap: nothing to check it against
     if not skin:
+        # Every skin landmark was dropped (the filters removed them all: a failed wrap). Nothing is left to measure the wrap
+        # by, so the dropped ones' error stands in (px_with_dropped > WITH_DROPPED_THRESHOLD_PX flags the frame).
+        if skin_all:
+            return {"n": 0, "px_with_dropped": round(float(np.mean(skin_all)), 3), "dropped": len(dropped), **out}
         return out or None
-    tgt = np.array([[target[j]["x"], target[j]["y"], target[j]["z"]] for j in skin], dtype=np.float64)
-    src = np.array([mesh_utils.pot_row_world_xyz(V, F, neutral[j]) for j in skin])
-    tgt_w, src_w = dynamic_transform.untransform(tgt, params), dynamic_transform.untransform(src, params)
-    px = np.linalg.norm(camera_utils.project_points(tgt_w, K, Rt) - camera_utils.project_points(src_w, K, Rt), axis=1)
-    return {"px": round(float(px.mean()), 3), "world": round(float(np.linalg.norm(tgt_w - src_w, axis=1).mean()), 3),
-            "n": len(skin), **out}
+    return {"px": round(float(np.mean(skin)), 3), "n": len(skin), "px_with_dropped": round(float(np.mean(skin_all)), 3),
+            "dropped": len(dropped), **out}
 
 
 def process_capture(capture_id: str, threshold: float, chin_threshold: float, apply: bool, pot_rows: dict) -> dict:
+    """check_capture(), then drops per-frame keypoints_3d files that were downloaded again for it
+    (file-count quota) -- the neutral frame's file stays."""
+    try:
+        return check_capture(capture_id, threshold, chin_threshold, apply, pot_rows)
+    finally:
+        if os.environ.get("KEEP_EXTRACTED") != "1":
+            import ava256_remote
+            try:
+                neutral = json.loads((LANDMARK_ROOT / capture_id / "neutral_frame.json").read_text())["frame_id"]
+            except (OSError, KeyError, ValueError):
+                neutral = None
+            ava256_remote.delete_extracted_decoder(DATA_ROOT / capture_id, keep_frame_ids=[neutral] if neutral else [])
+
+
+def check_capture(capture_id: str, threshold: float, chin_threshold: float, apply: bool, pot_rows: dict) -> dict:
     review_csv = REVIEW_ROOT / f"{capture_id}.csv"
-    actor_dir = DATA_ROOT / capture_id
-    params = dynamic_transform.load_params(dynamic_transform.params_path(WRAPS_ROOT, capture_id))
     rows = read_csv(review_csv)
     if not rows:
         return {"capture": capture_id, "frames": 0}
-    first = trimesh.load(str(WRAPS_ROOT / capture_id / rows[0][0] / "wrapped_mesh.obj"), process=False)
-    verts0 = dynamic_transform.untransform(np.asarray(first.vertices, dtype=np.float64), params)
-    camera_id, K, Rt = frontal_camera(actor_dir, verts0, np.asarray(first.faces), pot_rows)
-
+    camera_id = "all facing cameras"
     errors: dict[str, dict] = {}
     failed = 0
-    for frame_id, _status in rows:
+    saved = ERRORS_DIR / f"{capture_id}.json"
+    for frame_id, _status in ([] if FROM_SAVED and saved.exists() else rows):
         try:
-            err = frame_error(WRAPS_ROOT / capture_id / frame_id, params, K, Rt, actor_dir, pot_rows)
-        except (OSError, ValueError, KeyError, json.JSONDecodeError):
+            err = frame_error(capture_id, frame_id)
+        except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            if not failed:
+                print(f"  {capture_id}/{frame_id}: {exc!r}", flush=True)
             failed += 1
             continue
         if err is not None:
             errors[frame_id] = err
 
+    released: set[str] = set()
+    if FROM_SAVED and saved.exists():
+        errors = json.loads(saved.read_text())["frames"]
+        # Saved results from before the chin-exclusion rule: a chin that run_pipeline.py's filters kept out of the wrap
+        # is not checked. Frames that were flagged for that chin alone are released again (see below).
+        for frame_id, e in errors.items():
+            if "chin_px" not in e:
+                continue
+            try:
+                record = json.loads((WRAPS_ROOT / capture_id / frame_id / "landmark_error_filter.json").read_text())
+                in_wrap = {int(i) for i in record["errors_px"]} - {int(i) for i in record["dropped"]}
+            except (OSError, KeyError, ValueError):
+                continue
+            if CHIN_INDEX not in in_wrap:
+                if e["chin_px"] > chin_threshold:
+                    released.add(frame_id)
+                del e["chin_px"]
+                e["chin_excluded"] = True
     ERRORS_DIR.mkdir(parents=True, exist_ok=True)
     tmp = ERRORS_DIR / f"{capture_id}.json.tmp"
     tmp.write_text(json.dumps({"camera": camera_id, "threshold_px": threshold, "chin_threshold_px": chin_threshold,
@@ -176,8 +222,21 @@ def process_capture(capture_id: str, threshold: float, chin_threshold: float, ap
 
     skin_over = {f for f, e in errors.items() if e.get("px", 0.0) > threshold}
     chin_over = {f for f, e in errors.items() if e.get("chin_px", 0.0) > chin_threshold}
-    over = skin_over | chin_over
-    flagged = kept_label = 0
+    dropped_over = {f for f, e in errors.items() if e.get("px_with_dropped", 0.0) > WITH_DROPPED_THRESHOLD_PX}
+    over = skin_over | chin_over | dropped_over
+    flagged = kept_label = unflagged = 0
+    if apply and released - over:
+        with capture_lock(capture_id):
+            if review_csv.exists():
+                current = read_csv(review_csv)
+                updated = []
+                for frame_id, status in current:
+                    if frame_id in released - over and status == "Invalid":
+                        updated.append((frame_id, "unconfirmed"))
+                        unflagged += 1
+                    else:
+                        updated.append((frame_id, status))
+                write_csv(review_csv, updated)
     if apply and over:
         with capture_lock(capture_id):
             if review_csv.exists():  # not moved away by Done meanwhile
@@ -193,9 +252,9 @@ def process_capture(capture_id: str, threshold: float, chin_threshold: float, ap
                         updated.append((frame_id, status))
                 write_csv(review_csv, updated)
     return {"capture": capture_id, "camera": camera_id, "frames": len(rows), "measured": len(errors), "failed": failed,
-            "over": len(over), "skin_over": len(skin_over), "chin_over": len(chin_over),
+            "over": len(over), "skin_over": len(skin_over), "chin_over": len(chin_over), "dropped_over": len(dropped_over),
             "chin_checked": sum(1 for e in errors.values() if "chin_px" in e),
-            "flagged": flagged, "kept_existing_label": kept_label,
+            "flagged": flagged, "kept_existing_label": kept_label, "unflagged": unflagged,
             "median_px": float(np.median([e["px"] for e in errors.values() if "px" in e]))
             if any("px" in e for e in errors.values()) else None,
             "median_chin_px": float(np.median([e["chin_px"] for e in errors.values() if "chin_px" in e]))
@@ -209,9 +268,15 @@ def main() -> int:
     parser.add_argument("--chin-threshold", type=float, default=DEFAULT_CHIN_THRESHOLD_PX,
                         help=f"Chin-vs-keypoints_3d-chin pixel distance above which a frame is flagged (default {DEFAULT_CHIN_THRESHOLD_PX})")
     parser.add_argument("--captures", nargs="*", default=None, help="Only these captures (default: every capture in review)")
+    parser.add_argument("--with-dropped-threshold", type=float, default=DEFAULT_WITH_DROPPED_THRESHOLD_PX,
+                        help="Mean error over ALL annotated skin landmarks, dropped ones included, above which a frame is flagged "
+                             f"(default {DEFAULT_WITH_DROPPED_THRESHOLD_PX})")
+    parser.add_argument("--from-saved", action="store_true", help="Reuse skin_errors/<capture>.json instead of re-measuring (re-apply new thresholds quickly)")
     parser.add_argument("--parallel", type=int, default=16)
     parser.add_argument("--apply", action="store_true", help="Set flagged, still-unconfirmed frames to Invalid in the CSV")
     args = parser.parse_args()
+    global FROM_SAVED, WITH_DROPPED_THRESHOLD_PX
+    FROM_SAVED, WITH_DROPPED_THRESHOLD_PX = args.from_saved, args.with_dropped_threshold
 
     captures = sorted(p.stem for p in REVIEW_ROOT.glob("*.csv") if "--" in p.stem)
     if args.captures:

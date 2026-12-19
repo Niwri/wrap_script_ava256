@@ -42,13 +42,26 @@ class CaptureResult:
     passed: bool
 
 
-def discover_unlabeled_captures(ava256_data_root: Path, label_tracker_path: Path) -> list[str]:
+# Captures that failed earlier in this (--poll) run: not retried every sweep, since their
+# status doesn't change and each attempt re-downloads their cameras. Restart to retry.
+FAILED_THIS_RUN: set[str] = set()
+EAR_READY_STATUSES = ("both", "one", "never")
+
+
+def discover_unlabeled_captures(ava256_data_root: Path, label_tracker_path: Path,
+                                ava256_landmark_root: Path | None = None) -> list[str]:
+    """Captures at "unlabeled"; with ava256_landmark_root, only those whose ears are labeled in
+    FaceView (Both ears / One ear / Never ear, landmark_map.ear_label_status)."""
+    import landmark_map
+
     tracker = Ava256LabelTracker(label_tracker_path)
     all_statuses = tracker.get_all()
     captures = sorted(p.name for p in Path(ava256_data_root).iterdir() if p.is_dir())
     return [
         c for c in captures
         if tracker.get_status(c, all_statuses=all_statuses) == "unlabeled"
+        and (ava256_landmark_root is None
+             or landmark_map.ear_label_status(ava256_landmark_root, c) in EAR_READY_STATUSES)
     ]
 
 
@@ -113,7 +126,12 @@ def run_sweep(args, extra_flags: list[str]) -> tuple[int, int]:
         captures = discover_mask_captures(Path(args.ava256_data_root), Path(args.ava256_landmark_root),
                                           Path(args.ava256_output_root), args.force)
     else:
-        captures = discover_unlabeled_captures(Path(args.ava256_data_root), Path(args.label_tracker_path))
+        captures = discover_unlabeled_captures(
+            Path(args.ava256_data_root), Path(args.label_tracker_path),
+            Path(args.ava256_landmark_root) if args.require_ear_label else None,
+        )
+        if args.poll:
+            captures = [c for c in captures if c not in FAILED_THIS_RUN]
 
     if not captures:
         print("No captures to process.")
@@ -136,6 +154,7 @@ def run_sweep(args, extra_flags: list[str]) -> tuple[int, int]:
                 passed += 1
             else:
                 failed += 1
+                FAILED_THIS_RUN.add(result.capture_id)
     return passed, failed
 
 
@@ -174,6 +193,13 @@ def main() -> int:
     parser.add_argument("--gpu-ids", nargs="+", default=None)
     parser.add_argument("--log-dir", default=None)
     parser.add_argument("--poll", action="store_true", help="Loop forever, re-sweeping every %ds (default: one-shot)" % POLL_INTERVAL_SECONDS)
+    parser.add_argument("--segments", nargs="+", default=None,
+                        help="Passed to each run_neutral_skin_propagation.py: restrict propagation to these seg_ids")
+    parser.add_argument("--max-frames-per-segment", type=int, default=None,
+                        help="Passed to each run_neutral_skin_propagation.py: cap frames processed per segment")
+    parser.add_argument("--require-ear-label", action="store_true",
+                        help="Without --captures, only propagate captures whose ears are labeled in FaceView "
+                             "(Both ears / One ear / Never ear)")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -205,6 +231,10 @@ def main() -> int:
         "--min-cameras-per-landmark", str(args.min_cameras_per_landmark),
         "--angle-threshold-deg", str(args.angle_threshold_deg),
     ]
+    if args.segments:
+        extra_flags += ["--segments", *args.segments]
+    if args.max_frames_per_segment is not None:
+        extra_flags += ["--max-frames-per-segment", str(args.max_frames_per_segment)]
     if args.force:
         extra_flags.append("--force")
     if args.mask_only:

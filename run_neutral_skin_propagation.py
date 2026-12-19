@@ -45,6 +45,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
 import landmark_map
+import landmark_store
 import mesh_utils
 import camera_utils
 import camera_selection
@@ -257,6 +258,9 @@ def _capture_propagation_lock(landmark_root: Path, capture_id: str):
 # --- output --------------------------------------------------------------------
 
 def group_for_index(index: int) -> str:
+    import extra_skin_landmarks  # opt-in extra skin rows (AVA256_EXTRA_SKIN=1) get their own group: the shared "skin" one is untouched
+    if index in extra_skin_landmarks.indices():
+        return extra_skin_landmarks.GROUP
     if index >= landmark_map.NUM_STANDARD_LANDMARKS:
         return "skin"
     return landmark_map.group_for_standard_index(index) or "other"
@@ -275,10 +279,10 @@ def write_frame_outputs(
     points_by_group: dict[str, list[dict]],
     dry_run: bool,
 ) -> None:
-    for group, points in points_by_group.items():
-        if not points:
-            continue
-        payload = {
+    """Records every landmark group of the frame in the capture's single landmarks.jsonl (landmark_store.py),
+    in one locked append, instead of one <group>_<frame>.json file per group."""
+    payloads = {
+        group: {
             "capture_id": capture_id,
             "frame_id": frame_id,
             "neutral_frame_id": neutral_frame_id,
@@ -286,14 +290,11 @@ def write_frame_outputs(
             "group": group,
             "points": points,
         }
-        out_dir = landmark_root / capture_id
-        out_path = out_dir / f"{group}_{frame_id}.json"
-        if dry_run:
-            continue
-        out_dir.mkdir(parents=True, exist_ok=True)
-        tmp_path = out_path.with_suffix(".json.tmp")
-        tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        tmp_path.replace(out_path)
+        for group, points in points_by_group.items() if points
+    }
+    if dry_run or not payloads:
+        return
+    landmark_store.LandmarkStore(landmark_root, capture_id).put_frame(frame_id, payloads)
 
 
 # --- main propagation ----------------------------------------------------------
@@ -418,7 +419,7 @@ def ensure_capture_face_mask(capture_id: str, *, force: bool = False, dry_run: b
     kp_by_id = mesh_utils.keypoints_3d_by_id(actor_dir, neutral_frame_id)
     targets = {}
     for i in landmark_map.used_landmark_indices(len(pot_rows_by_index)):
-        kp_id = landmark_map.STANDARD_INDEX_TO_KEYPOINT3D_ID.get(i) if i < landmark_map.NUM_STANDARD_LANDMARKS else None
+        kp_id = landmark_map.keypoints_3d_id_for_index(i)
         if kp_id is not None and kp_id in kp_by_id:
             targets[i] = np.asarray(kp_by_id[kp_id], dtype=np.float64)
         else:
@@ -534,9 +535,9 @@ def closest_segment_frame_to_neutral(actor_dir: Path, neutral_frame_id: str, can
 def ensure_segment_masks(capture_id: str, *, segments_filter: list[str] | None = None, force: bool = False,
                          dry_run: bool = False, **wrap_kwargs) -> dict[str, list[int]]:
     """Per-expression face mask + SAM landmark filter, built the same way as
-    the neutral frame's (ensure_capture_face_mask), on each segment's FIRST
-    frame (the first listed frame with propagated landmarks, neutral frame
-    excluded; --segments restricts):
+    the neutral frame's (ensure_capture_face_mask), on each segment's mask frame
+    (the segment's propagated frame closest to the neutral frame, see
+    closest_segment_frame_to_neutral; the neutral frame is excluded; --segments restricts):
       1. wrap that frame with its skin landmarks and the static
          facescape_mask.txt (no landmark filter, no label change) -- the
          bootstrap wrap the mask is voted on, like the neutral's second wrap;
@@ -549,7 +550,9 @@ def ensure_segment_masks(capture_id: str, *, segments_filter: list[str] | None =
       4. from the same SAM masks, the landmark filter on that frame's targets
          (run_pipeline._build_propagated_target_correspondence, incl. its
          per-frame keypoints_3d gate) and its kinematic_tracking mesh ->
-         landmark_filter_<seg_id>.json.
+         landmark_filter_<seg_id>.json;
+      5. the frame is wrapped again with that mask and filter (it is a real frame of the
+         segment, not just an input to them).
     All stored with the neutral frame's outputs; run_pipeline.py uses them for
     every non-neutral frame of the segment. Existing segment outputs are kept
     unless force. Needs the capture's neutral face masks first (the dynamic
@@ -571,7 +574,7 @@ def ensure_segment_masks(capture_id: str, *, segments_filter: list[str] | None =
     segments = read_segments(actor_dir)
     if segments_filter:
         segments = {seg: frames for seg, frames in segments.items() if seg in segments_filter}
-    capture_landmark_dir = ava256_landmark_root / capture_id
+    landmark_frames = landmark_store.LandmarkStore(ava256_landmark_root, capture_id)
     todo = {}
     for seg_id, frames in segments.items():
         outputs = (landmark_sam_filter.segment_filter_path(output_dir, seg_id),
@@ -581,7 +584,7 @@ def ensure_segment_masks(capture_id: str, *, segments_filter: list[str] | None =
         # Candidates: the segment's frames with propagated landmarks; the one
         # closest to the neutral frame is picked below (closest_segment_frame_to_neutral).
         candidates = [f for f in frames
-                      if f != neutral_frame_id and next(capture_landmark_dir.glob(f"*_{f}.json"), None)]
+                      if f != neutral_frame_id and landmark_frames.has_frame(f)]
         if candidates:
             todo[seg_id] = candidates
     if not todo:
@@ -692,6 +695,14 @@ def ensure_segment_masks(capture_id: str, *, segments_filter: list[str] | None =
         print(f"{tag}: face mask {len(included)} included / {len(excluded)} excluded faces ({len(sam_masks)} front "
               f"cameras); landmark filter kept {len(payload['kept'])}, dropped {len(payload['dropped'])}: {payload['dropped']}")
 
+        # 5) Re-wrap this frame for real. Step 1's wrap used the static mask and no landmark filter (it is
+        #    only the input the mask and filter were built from), and run_pipeline skips frames that already
+        #    have a wrapped_mesh.obj -- left as is, this frame would stay a static-mask wrap for good, whose
+        #    ears / head sides follow the scan out into the hair.
+        print(f"{tag}: re-wrapping with its own face mask and landmark filter")
+        wrap_pipeline(capture_id, **wrap_kwargs, frame_id_override=frame_id, include_skin=True,
+                      use_face_ray_masking=True, mark_unconfirmed=False, force=True)
+
     global _raft_for_segment_masks
     face_ray_masking_ava256._bg_segmenter = None
     face_ray_masking_ava256._face_segmenter = None
@@ -789,6 +800,7 @@ def process_capture(
     force: bool = False,
     mask_only: bool = False,
     recompute_scale: bool = False,
+    only_extra_skin: bool = False,
 ) -> None:
     global _raft_checkpoint_for_segment_masks
     _raft_checkpoint_for_segment_masks = raft_checkpoint_path
@@ -834,7 +846,7 @@ def process_capture(
         # own status filter only applies to the automatic sweep -- an
         # explicit --captures list (batch OR single-capture CLI) bypasses it
         # entirely and would otherwise redo this every time.
-        if not force:
+        if not force and not only_extra_skin:
             existing_status = Ava256LabelTracker(label_tracker_path).get_status(capture_id)
             if existing_status != "unlabeled":
                 print(
@@ -911,10 +923,26 @@ def process_capture(
         # interpolation happened to put that mesh vertex, not a real
         # landmark; propagating/tracking that is meaningless and was
         # inflating the non-skin point count well past FaceScape's own 45.
+        # Ear tops (2/9) labeled in FaceView are tracked too, when the capture has them.
+        ear_tops = landmark_map.load_ear_tops(ava256_landmark_root, capture_id, neutral_frame_id)
+        if ear_tops:
+            print(f"{capture_id}: propagating labeled ear tops {sorted(ear_tops)}")
         landmark_indices = sorted(
             set(landmark_map.STANDARD_INDEX_TO_KEYPOINT3D_ID.keys())
             | set(range(landmark_map.NUM_STANDARD_LANDMARKS, len(pot_rows)))
-        )
+            | set(ear_tops)
+        ) 
+        # opt-in inner-lip extras (inner_lip_landmarks) come straight from keypoints_3d every frame: not tracked
+        import inner_lip_landmarks
+        landmark_indices = [i for i in landmark_indices if i not in inner_lip_landmarks.index_to_keypoint3d_id()]
+        if only_extra_skin:
+            # Track just the opt-in extra skin rows (extra_skin_landmarks) on an already-propagated capture: its other landmarks,
+            # masks and label are left alone, the points go to the "skin_extra" group of each propagated frame.
+            import extra_skin_landmarks
+            if not extra_skin_landmarks.enabled():
+                raise SystemExit("--only-extra-skin needs AVA256_EXTRA_SKIN=1")
+            landmark_indices = extra_skin_landmarks.indices()
+            ear_tops = {}
         pot_rows_by_index = {i: pot_rows[i] for i in landmark_indices}
 
         camera_ids = camera_utils.load_all_camera_ids(actor_dir)
@@ -926,8 +954,33 @@ def process_capture(
             camera_ids, camera_params,
             min_cameras=min_cameras_per_landmark, angle_threshold_deg=angle_threshold_deg,
         )
+        # Ear tops are tracked in the cameras they were clicked in (FaceView), not the geometric pick.
+        if ear_tops:
+            for idx, clicked in landmark_map.load_ear_top_cameras(ava256_landmark_root, capture_id, neutral_frame_id).items():
+                clicked = [c for c in clicked if c in camera_params]
+                if idx in ear_tops and len(clicked) >= 2:
+                    assignment[idx] = clicked
+                    print(f"{capture_id}: ear top {idx} tracked in its clicked cameras {clicked}")
+        # A landmark the occlusion test leaves without cameras (thin ear geometry blocks every ray
+        # from e.g. index 4) would never be tracked: borrow the cameras of the nearest landmark
+        # that has some, on the neutral wrap.
+        landmark_xyz = {i: mesh_utils.pot_row_world_xyz(wrapped_verts, wrapped_faces, pot_rows_by_index[i])
+                        for i in landmark_indices}
+        with_cameras = [i for i in landmark_indices if len(assignment.get(i, [])) >= 2]
+        for idx in landmark_indices:
+            if len(assignment.get(idx, [])) >= 2 or not with_cameras:
+                continue
+            nearest = min(with_cameras, key=lambda j: float(np.linalg.norm(landmark_xyz[j] - landmark_xyz[idx])))
+            assignment[idx] = list(assignment[nearest])
+            print(f"{capture_id}: landmark {idx} has no unoccluded camera -- tracking it in landmark {nearest}'s "
+                  f"cameras {assignment[idx]} ({np.linalg.norm(landmark_xyz[nearest] - landmark_xyz[idx]):.1f} away)")
         cameras_used = sorted({c for cams in assignment.values() for c in cams})
-        print(f"Camera selection done: {len(cameras_used)} distinct cameras across {len(landmark_indices)} landmarks")
+        print(f"Camera selection done: {len(cameras_used)} distinct cameras across {len(landmark_indices)} landmarks: {cameras_used}")
+        # Tracking reads every frame of these cameras: fetch their image zips up front, in
+        # parallel (anything else is downloaded on first read, see ava256_remote.py).
+        if not dry_run:
+            import ava256_remote
+            ava256_remote.prefetch_cameras(actor_dir, cameras_used)
 
         # camera -> landmark_indices it's responsible for
         landmarks_by_camera: dict[str, list[int]] = {}
@@ -949,6 +1002,7 @@ def process_capture(
         for cam_id, indices in landmarks_by_camera.items():
             K, Rt = camera_params[cam_id]
             xyzs = np.array([forehead_pts[i] if i in forehead_pts else
+                             ear_tops[i] if i in ear_tops else  # the labeled position itself
                              mesh_utils.pot_row_world_xyz(wrapped_verts, wrapped_faces, pot_rows_by_index[i]) for i in indices])
             px = camera_utils.project_points(xyzs, K, Rt)
             neutral_seed_px[cam_id] = {idx: (float(px[j, 0]), float(px[j, 1])) for j, idx in enumerate(indices)}
@@ -1072,6 +1126,11 @@ def process_capture(
                 ava256_landmark_root, capture_id, frame_id, neutral_frame_id, seg_id, points_by_group, dry_run
             )
 
+        if only_extra_skin:
+            print(f"{capture_id}: propagated extra skin rows {landmark_indices[0]}-{landmark_indices[-1]} to "
+                  f"{len(tracked_by_frame_and_landmark)} frame(s); masks, other landmarks and the label are unchanged")
+            return
+
         # The neutral frame's skin landmarks exist now: re-wrap it with them
         # and compute the capture's face mask (GPU). Free the trackers first.
         del cotracker_model, raft_model
@@ -1145,6 +1204,9 @@ def main() -> int:
                         help="Recompute the capture's dynamic_transform_params.npz (face-based scale) and redo the "
                              "bootstrap neutral wrap with it before propagating (use with --force on an already "
                              "propagated capture). Not combined with --mask-only.")
+    parser.add_argument("--only-extra-skin", action="store_true",
+                        help="Only track the opt-in extra skin rows (AVA256_EXTRA_SKIN=1, extra_skin_landmarks.py) of an "
+                             "already-propagated capture; writes them as group 'skin_extra', touches nothing else")
     args = parser.parse_args()
     if args.recompute_scale and args.mask_only:
         parser.error("--recompute-scale needs a full propagation (the skin seeds come from the bootstrap wrap); drop --mask-only")
@@ -1180,6 +1242,7 @@ def main() -> int:
         force=args.force,
         mask_only=args.mask_only,
         recompute_scale=args.recompute_scale,
+        only_extra_skin=args.only_extra_skin,
     )
     return 0
 

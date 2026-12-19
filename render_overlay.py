@@ -58,6 +58,9 @@ import trimesh
 from PIL import Image
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in __import__("sys").path:
+    __import__("sys").path.insert(0, str(SCRIPT_DIR))
+import ava256_remote  # noqa: E402
 DEFAULT_ACTOR_DIR = Path("/scratch/thirty/irwinngo/ava-256/20210810--1306--FXN596")
 OUTPUT_ROOT = SCRIPT_DIR / "renders"
 FACE_TOPOLOGY_PATH = SCRIPT_DIR / "face_topology.obj"  # not used by load_camera/load_image/project_points -- camera_utils.py's own only real usage of this module
@@ -156,6 +159,9 @@ def load_image(actor_dir: Path, camera_id: str, frame_id: str) -> np.ndarray:
     extracted in bulk -- these zips are large and per-camera), as BGR (cv2
     convention)."""
     zip_path = actor_dir / "decoder" / "image" / f"cam{camera_id}.zip"
+    if not zip_path.exists():
+        # Not downloaded yet -- fetch the whole camera zip (ava256_remote.py).
+        ava256_remote.ensure_camera_zip(actor_dir, camera_id)
     if not zip_path.exists():
         raise FileNotFoundError(f"No image zip for camera {camera_id}: {zip_path}")
     with zipfile.ZipFile(zip_path) as zf:

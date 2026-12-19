@@ -27,12 +27,14 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Folder/tool paths from .env (load_env.sh); the defaults below apply only to keys it lacks.
+source "${SCRIPT_DIR}/load_env.sh"
 
 # --- Ava-256 dataset ---------------------------------------------------------
-: "${AVA256_DATA_ROOT:=/scratch/thirty/irwinngo/ava-256}"
-: "${AVA256_LANDMARK_ROOT:=/scratch/ondemand32/irwinngo/landmarks_ava-256/}"
-: "${AVA256_OUTPUT_ROOT:=/scratch/ondemand32/irwinngo/ava_256_output/}"
-: "${LABEL_TRACKER_PATH:=/scratch/ondemand32/irwinngo/label_tracker.json}"
+: "${AVA256_DATA_ROOT:=/scratch/niwri/ava-256}"
+: "${AVA256_LANDMARK_ROOT:=/scratch/niwri/landmarks_ava-256/}"
+: "${AVA256_OUTPUT_ROOT:=/scratch/niwri/ava_256_output/}"
+: "${LABEL_TRACKER_PATH:=/home/niwri/projects/aip-karans/niwri/label_tracker.json}"
 : "${AVA256_MESH_TOPOLOGY_PATH:=${SCRIPT_DIR}/face_topology.obj}"
 
 # --- FaceScape wrap driver (template.wrap graph + FLAME assets) --------------
@@ -47,23 +49,26 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${WRAP_SCRIPT_DIR:=${SCRIPT_DIR}/segmentation}"
 
 # --- FaceForm Wrap (R3DS Wrap4D) application ---------------------------------
-: "${FACEFORM_WRAP_PATH:=/scratch/ondemand32/irwinngo/faceform/Faceform_Wrap_2025.11.14_Linux/WrapCmd}"
-: "${FACEFORM_WRAP_LICENSE_PATH:=/scratch/ondemand32/irwinngo/faceform/Faceform_Wrap_License_1035244_10483637.lic}"
+: "${FACEFORM_WRAP_PATH:=/datasets/nersemble-data/faceform/Faceform_Wrap_2025.11.14_Linux/WrapCmd}"
+: "${FACEFORM_WRAP_LICENSE_PATH:=/datasets/nersemble-data/faceform/Faceform_Wrap_License_1035244_10483637.lic}"
 
 # --- Model checkpoints (face_ray_masking's segmentation) ---------------------
-: "${MODELS_PATH:=/scratch/ondemand32/irwinngo/models}"
+: "${MODELS_PATH:=/datasets/nersemble-data/models}"
 : "${SAM_CHECKPOINT_PATH:=${MODELS_PATH}/sam_vit_h_4b8939.pth}"
 : "${U2NET_CHECKPOINT_PATH:=${MODELS_PATH}/u2net_human_seg.pth}"
 
 # --- Automatic keyline-video output (batch-only feature) ---------------------
-: "${LINE_RENDERS_ROOT:=/scratch/ondemand32/irwinngo/line_renders_ava256}"
+: "${LINE_RENDERS_ROOT:=/scratch/niwri/line_renders_ava256}"
 # Landmark point-overlay video (point_overlay.py), rendered next to the keyline video.
-: "${POINT_OVERLAY_ROOT:=/scratch/ondemand32/irwinngo/point_overlay_renders_ava256}"
+: "${POINT_OVERLAY_ROOT:=/scratch/niwri/point_overlay_renders_ava256}"
+
+# Wrapped mesh shaded over the photo (render_mesh_overlay.py), the third review video.
+: "${MESH_OVERLAY_ROOT:=/scratch/niwri/mesh_overlay_renders_ava256}"
 
 # --- FaceView frame labels (read by --rerun-only) ------------------------------
 # <capture>.csv with FRAME_ID,STATUS (Valid / Invalid / Rerun), archived by
 # FaceView's Ava-256 tab on Done.
-: "${FRAME_LABEL_PATH:=/scratch/ondemand32/irwinngo/ava256-labels}"
+: "${FRAME_LABEL_PATH:=/scratch/niwri/ava256-labels}"
 
 # --- Parallelism ---------------------------------------------------------------
 # Leave PARALLEL=1/GPU_IDS unset to run one capture at a time on the default
@@ -76,7 +81,7 @@ if [ -n "${GPU_IDS:-}" ]; then
     GPU_IDS_ARGS=(--gpu-ids ${GPU_IDS})
 fi
 
-: "${PYTHON_BIN:=/scratch/ondemand32/irwinngo/envs/faceview_venv/bin/python}"
+: "${PYTHON_BIN:=/home/niwri/envs/faceview_venv/bin/python}"
 
 exec "${PYTHON_BIN}" "${SCRIPT_DIR}/run_pipeline_batch.py" \
     --ava256-data-root "${AVA256_DATA_ROOT}" \
@@ -97,6 +102,7 @@ exec "${PYTHON_BIN}" "${SCRIPT_DIR}/run_pipeline_batch.py" \
     --facescape-run-pipeline-path "${FACESCAPE_RUN_PIPELINE_PATH}" \
     --line-renders-root "${LINE_RENDERS_ROOT}" \
     --point-overlay-root "${POINT_OVERLAY_ROOT}" \
+    --mesh-overlay-root "${MESH_OVERLAY_ROOT}" \
     --frame-label-path "${FRAME_LABEL_PATH}" \
     --parallel "${PARALLEL}" \
     "${GPU_IDS_ARGS[@]}" \

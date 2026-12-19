@@ -41,6 +41,8 @@ sys.path.insert(0, str(SCRIPT_DIR))
 
 import landmark_map
 import landmark_sam_filter
+import landmark_store
+import inner_lip_landmarks
 import mesh_utils
 import camera_utils
 import dynamic_transform
@@ -134,14 +136,17 @@ def ensure_roots(*, landmark_root: Path, output_root: Path, label_tracker_path: 
 
 
 @contextmanager
-def _capture_pipeline_lock(output_root: Path, capture_id: str):
+def _capture_pipeline_lock(output_root: Path, capture_id: str, frame_id: str | None = None):
     """Exclusive, non-blocking per-capture flock -- output_root/<capture>/
     .pipeline.lock -- so concurrent run_pipeline.py invocations never
     double-wrap the same capture. Yields True if acquired (caller should
-    proceed), False if another run already holds it (caller should skip)."""
+    proceed), False if another run already holds it (caller should skip).
+    PIPELINE_LOCK_PER_FRAME=1 locks per frame (.pipeline.<frame_id>.lock) instead, so several workers can
+    wrap different frames of one capture at once."""
     lock_dir = output_root / capture_id
     lock_dir.mkdir(parents=True, exist_ok=True)
-    lock_file = open(lock_dir / ".pipeline.lock", "w")
+    per_frame = frame_id is not None and os.environ.get("PIPELINE_LOCK_PER_FRAME") == "1"
+    lock_file = open(lock_dir / (f".pipeline.{frame_id}.lock" if per_frame else ".pipeline.lock"), "w")
     try:
         fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
@@ -252,6 +257,7 @@ def _build_target_correspondence(
     prior_wrap_verts: np.ndarray | None,
     faces: np.ndarray,
     transform_params: dict | None = None,
+    ear_tops: dict[int, list[float]] | None = None,
 ) -> tuple[list[dict[str, float]], list[int]]:
     """Returns (target_points, missing_indices). target_points is a flat
     list matching pot_rows' own length/position -- one {"x","y","z"} dict
@@ -270,6 +276,13 @@ def _build_target_correspondence(
     missing_indices: list[int] = []
 
     for std_idx in range(landmark_map.NUM_STANDARD_LANDMARKS):
+        if ear_tops and std_idx in ear_tops:
+            # Ear top labeled in FaceView (landmark_map.load_ear_tops), same world space as keypoints_3d.
+            xyz = np.array(ear_tops[std_idx], dtype=np.float64)
+            if transform_params is not None:
+                xyz = dynamic_transform.transform(xyz[None, :], transform_params)[0]
+            target_points[std_idx] = {"x": float(xyz[0]), "y": float(xyz[1]), "z": float(xyz[2])}
+            continue
         if std_idx in landmark_map.ALWAYS_EXCLUDED_INDICES:
             missing_indices.append(std_idx)
             continue
@@ -283,7 +296,17 @@ def _build_target_correspondence(
             xyz = dynamic_transform.transform(xyz[None, :], transform_params)[0]
         target_points[std_idx] = {"x": float(xyz[0]), "y": float(xyz[1]), "z": float(xyz[2])}
 
+    extra_kp = inner_lip_landmarks.index_to_keypoint3d_id()  # opt-in inner-lip rows: keypoints_3d, like the standard rows above
     for skin_idx in range(landmark_map.NUM_STANDARD_LANDMARKS, len(pot_rows)):
+        if skin_idx in extra_kp:
+            if extra_kp[skin_idx] not in kp_by_id:
+                missing_indices.append(skin_idx)
+                continue
+            xyz = np.array(kp_by_id[extra_kp[skin_idx]], dtype=np.float64)
+            if transform_params is not None:
+                xyz = dynamic_transform.transform(xyz[None, :], transform_params)[0]
+            target_points[skin_idx] = {"x": float(xyz[0]), "y": float(xyz[1]), "z": float(xyz[2])}
+            continue
         if include_skin and prior_wrap_verts is not None:
             vertex_idx = mesh_utils.pot_row_vertex_index(faces, pot_rows[skin_idx])
             xyz = prior_wrap_verts[vertex_idx]
@@ -295,22 +318,24 @@ def _build_target_correspondence(
 
 
 def _load_propagated_points(landmark_root: Path, capture_id: str, frame_id: str) -> dict[int, tuple[float, float, float]]:
-    """index -> (x,y,z), merged across every {group}_<frame_id>.json file
-    run_neutral_skin_propagation.py wrote for this capture/frame (ear/
-    nosebridge/undernose/eyebrow/chin/eyelid_lip/skin -- see its own
-    write_frame_outputs())."""
+    """index -> (x,y,z), merged across every landmark group run_neutral_skin_propagation.py wrote for this
+    capture/frame (ear/nosebridge/undernose/eyebrow/chin/eyelid_lip/skin -- see its own write_frame_outputs()),
+    read through landmark_store (the capture's landmarks.jsonl, else loose {group}_<frame_id>.json files)."""
     points: dict[int, tuple[float, float, float]] = {}
-    capture_dir = Path(landmark_root) / capture_id
-    if not capture_dir.is_dir():
-        return points
-    for path in capture_dir.glob(f"*_{frame_id}.json"):
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            continue
-        for p in payload.get("points", []):
-            points[int(p["index"])] = (float(p["x"]), float(p["y"]), float(p["z"]))
+    for p in landmark_store.LandmarkStore(landmark_root, capture_id).frame_points(frame_id):
+        points[int(p["index"])] = (float(p["x"]), float(p["y"]), float(p["z"]))
     return points
+
+
+def _excluded_landmarks() -> set[int]:
+    """AVA256_EXCLUDE_LANDMARKS="30,47,...": landmark rows left out of every wrap's correspondence (opt-in)."""
+    return {int(t) for t in os.environ.get("AVA256_EXCLUDE_LANDMARKS", "").replace(",", " ").split() if t.strip()}
+
+
+def _forced_landmarks() -> set[int]:
+    """AVA256_KEEP_LANDMARKS="4,14": standard landmarks that no filter may drop (keypoints_3d gate, SAM landmark filter,
+    drop-and-rewrap) as long as the frame's propagated points have them."""
+    return {int(t) for t in os.environ.get("AVA256_KEEP_LANDMARKS", "").replace(",", " ").split() if t.strip()}
 
 
 def _build_propagated_target_correspondence(
@@ -330,8 +355,8 @@ def _build_propagated_target_correspondence(
     points during large mouth deformation (~10-13 unit Y error on indices
     25/26/55, index 56 lost entirely) while keypoints_3d has real per-frame
     data with only 1/30 eyelid_lip indices missing. Every other standard
-    group (ear/nosebridge/undernose/eyebrow/chin) still comes from
-    propagation, matching run_neutral_skin_propagation.py's own per-group
+    group (ear/nosebridge/undernose/eyebrow) still comes from
+    propagation (the chin comes from keypoints_3d, like eyelid_lip), matching run_neutral_skin_propagation.py's own per-group
     camera-selection/tracking work for those regions -- but every standard
     row (0-73) is only used on frames whose keypoints_3d has its keypoint
     (STANDARD_INDEX_TO_KEYPOINT3D_ID): keypoints_3d gates the standard
@@ -341,20 +366,39 @@ def _build_propagated_target_correspondence(
     same as before."""
     propagated = _load_propagated_points(ava256_landmark_root, capture_id, frame_id)
     kp_by_id = mesh_utils.keypoints_3d_by_id(actor_dir, frame_id)
-    eyelid_lip_indices = set(landmark_map.AVA256_STANDARD_INDEX_REGION_GROUPS["eyelid_lip"])
+    eyelid_lip_indices = set(landmark_map.keypoints_3d_direct_indices())  # eyelid/lip + chin
+    if os.environ.get("AVA256_EAR_FROM_KEYPOINTS3D") == "1":
+        # Opt-in: the ear points keypoints_3d has (1, 4, 6, 14) come from it directly, like eyelid/lip, instead of
+        # from propagation. The ear tops (2, 9) have no keypoint, so they stay the propagated / labeled ones.
+        eyelid_lip_indices |= {i for i in landmark_map.STANDARD_INDEX_TO_KEYPOINT3D_ID
+                               if i in landmark_map.AVA256_STANDARD_INDEX_REGION_GROUPS.get("ear", ())}
     target_points: list[dict[str, float]] = [{"x": 0.0, "y": 0.0, "z": 0.0} for _ in pot_rows]
     missing_indices: list[int] = []
+    extra_kp = inner_lip_landmarks.index_to_keypoint3d_id()  # opt-in inner-lip rows (keypoints_3d every frame, gated on it)
     for idx in range(len(pot_rows)):
+        if idx in extra_kp:
+            if extra_kp[idx] not in kp_by_id:
+                missing_indices.append(idx)
+                continue
+            xyz = dynamic_transform.transform(np.array(kp_by_id[extra_kp[idx]], dtype=np.float64)[None, :], transform_params)[0]
+            target_points[idx] = {"x": float(xyz[0]), "y": float(xyz[1]), "z": float(xyz[2])}
+            continue
+        if idx in landmark_map.EAR_TOP_INDICES and idx in propagated:
+            # Propagated from the labeled ear tops (only written when the capture has them);
+            # keypoints_3d has no ear-top keypoint to gate on.
+            xyz = dynamic_transform.transform(np.array(propagated[idx], dtype=np.float64)[None, :], transform_params)[0]
+            target_points[idx] = {"x": float(xyz[0]), "y": float(xyz[1]), "z": float(xyz[2])}
+            continue
         if idx in landmark_map.ALWAYS_EXCLUDED_INDICES:
             missing_indices.append(idx)
             continue
         if idx < landmark_map.NUM_STANDARD_LANDMARKS:
             # Per-frame keypoints_3d gate for every standard row.
             kp_id = landmark_map.STANDARD_INDEX_TO_KEYPOINT3D_ID.get(idx)
-            if kp_id is None or kp_id not in kp_by_id:
+            if (kp_id is None or kp_id not in kp_by_id) and not (idx in _forced_landmarks() and idx in propagated):
                 missing_indices.append(idx)
                 continue
-        if idx in eyelid_lip_indices:
+        if idx in eyelid_lip_indices and idx not in _forced_landmarks():
             xyz = np.array(kp_by_id[landmark_map.STANDARD_INDEX_TO_KEYPOINT3D_ID[idx]], dtype=np.float64)
         elif idx in propagated:
             xyz = np.array(propagated[idx], dtype=np.float64)
@@ -393,6 +437,7 @@ def run_pipeline(
     force: bool = False,
     mark_unconfirmed: bool = True,
     recompute_scale: bool = False,
+    rewrap_error_px: float | None = 12.0,
 ) -> Path:
     """Wraps one frame of a capture (CPU only: Wrap + numpy). Face ray
     masking is not done here: a skin-augmented wrap (include_skin, masking on)
@@ -436,7 +481,7 @@ def run_pipeline(
     if is_neutral_frame:
         expected_mask_path = neutral_dir / "face_ray_mask.json"
     else:
-        seg_id = landmark_sam_filter.segment_of_frame(actor_dir, frame_id)
+        seg_id = os.environ.get("AVA256_FORCE_SEGMENT") or landmark_sam_filter.segment_of_frame(actor_dir, frame_id)  # env: use that segment's mask + landmark filter for every frame
         expected_mask_path = landmark_sam_filter.segment_face_mask_path(neutral_dir, seg_id or "<unlisted>")
     if face_ray_mask_path_override is None and expected_mask_path.exists():
         face_ray_mask_path_override = expected_mask_path
@@ -449,7 +494,7 @@ def run_pipeline(
 
     output_dir = ava256_output_root / capture_id / frame_id
 
-    with _capture_pipeline_lock(ava256_output_root, capture_id) as acquired:
+    with _capture_pipeline_lock(ava256_output_root, capture_id, frame_id) as acquired:
         if not acquired:
             print(f"NOTE: {capture_id} already being wrapped by another run -- skipping")
             return output_dir / "wrapped_mesh.obj"
@@ -538,10 +583,13 @@ def run_pipeline(
         flame_faces = _flame_faces(default_neutral_mesh_path)
 
         if is_neutral_frame:
+            ear_tops = landmark_map.load_ear_tops(ava256_landmark_root, capture_id, frame_id)
+            if ear_tops:
+                print(f"Using labeled ear tops {sorted(ear_tops)} for {capture_id}/{frame_id}")
             target_points, missing_indices = _build_target_correspondence(
                 actor_dir, frame_id, pot_rows,
                 include_skin=include_skin, prior_wrap_verts=prior_wrap_verts, faces=flame_faces,
-                transform_params=transform_params,
+                transform_params=transform_params, ear_tops=ear_tops,
             )
             # Forehead shift (forehead_shift.py): the forehead skin targets come from the capture's
             # forehead_shift.json (shifted down over the bootstrap wrap) instead of the prior wrap.
@@ -575,7 +623,7 @@ def run_pipeline(
                 dropped = landmark_sam_filter.load_dropped_indices(neutral_dir)
                 fix = "--mask-only"
             else:
-                seg_id = landmark_sam_filter.segment_of_frame(actor_dir, frame_id)
+                seg_id = os.environ.get("AVA256_FORCE_SEGMENT") or landmark_sam_filter.segment_of_frame(actor_dir, frame_id)
                 source = landmark_sam_filter.segment_filter_path(neutral_dir, seg_id or "<unlisted>")
                 dropped = landmark_sam_filter.load_segment_dropped_indices(neutral_dir, seg_id) if seg_id else None
                 fix = f"--mask-only --segments {seg_id}"
@@ -584,11 +632,16 @@ def run_pipeline(
                     f"no landmark filter for {capture_id}/{frame_id} ({source}) -- run "
                     f"run_neutral_skin_propagation.py {capture_id} {fix} first"
                 )
-            dropped = [i for i in dropped if i < len(target_points) and i not in set(missing_indices)]
+            dropped = [i for i in dropped if i < len(target_points) and i not in set(missing_indices) and i not in _forced_landmarks()]
             if dropped:
                 print(f"NOTE: {len(dropped)} landmark(s) dropped by the SAM landmark filter ({source.name}) "
                       f"-- excluded from the correspondence map: {dropped}")
             missing_indices = sorted(set(missing_indices) | set(dropped))
+
+        excluded = {i for i in _excluded_landmarks() | inner_lip_landmarks.replaced_standard_indices() if i < len(target_points)}
+        if excluded:
+            print(f"NOTE: {len(excluded)} landmark(s) excluded by AVA256_EXCLUDE_LANDMARKS: {sorted(excluded)}")
+            missing_indices = sorted(set(missing_indices) | excluded)
 
         # 2.3) Same 180 deg X rotation as the scan, then an orientation check.
         target_points = _rotate_targets(target_points, set(missing_indices))
@@ -650,6 +703,51 @@ def run_pipeline(
         # Back to the plain template frame (undo the chin offset, then the flip).
         _unrotate_wrapped_obj(wrapped_mesh_path, chin_offset)
 
+        # 4) Drop-and-rewrap: landmarks whose annotated position sits more than rewrap_error_px from
+        # where the wrap put them (landmark_error_filter) are dropped from the correspondence, and the
+        # frame is wrapped once more without them. Skin-augmented wraps only -- the bootstrap wrap
+        # has no propagated landmarks to compare against.
+        if include_skin and rewrap_error_px:
+            import landmark_error_filter
+
+            error_roots = dict(ava256_data_root=ava256_data_root, ava256_output_root=ava256_output_root,
+                               ava256_landmark_root=ava256_landmark_root)
+            # Only landmarks actually in the wrap: ones already excluded (SAM filter, no keypoint, ...)
+            # have an arbitrary mesh position, so their "error" means nothing.
+            in_wrap = set(range(len(pot_rows))) - set(missing_indices)
+            errors = {i: e for i, e in landmark_error_filter.landmark_errors_px(capture_id, frame_id, **error_roots).items()
+                      if i in in_wrap}
+            dropped = [i for i in landmark_error_filter.landmarks_over_error(errors, rewrap_error_px, set()) if i not in _forced_landmarks()]
+            report = {"threshold_px": rewrap_error_px, "dropped": dropped,
+                      "errors_px": {str(i): round(e, 2) for i, e in sorted(errors.items())}}
+            if dropped:
+                print(f"Landmark error check {capture_id}/{frame_id}: {len(dropped)} of {len(errors)} landmark(s) over "
+                      f"{rewrap_error_px:g} px dropped, rewrapping: "
+                      + ", ".join(f"{i} ({errors[i]:.1f} px)" for i in dropped))
+                wrap_mesh(
+                    target_mesh_path=str(scan_obj_path),
+                    target_correspondence_path=str(correspondence_path),
+                    output_path=str(wrapped_mesh_path),
+                    extra_indices_to_remove=sorted(set(missing_indices) | set(dropped)),
+                    neutral_mesh_path=str(default_neutral_mesh_path),
+                    pot_template_path=str(extended_pot_path),
+                )
+                _unrotate_wrapped_obj(wrapped_mesh_path, chin_offset)
+                after = landmark_error_filter.landmark_errors_px(capture_id, frame_id, **error_roots)
+                kept = [e for i, e in after.items() if i in in_wrap and i not in set(dropped)]
+                report["dropped_errors_px_after_rewrap"] = {str(i): round(after[i], 2) for i in dropped if i in after}
+                report["rewrapped"] = True
+                report["mean_error_px_kept_landmarks"] = {
+                    "before": round(float(np.mean([e for i, e in errors.items() if i not in set(dropped)])), 3),
+                    "after": round(float(np.mean(kept)), 3)} if kept else None
+                print(f"Rewrap {capture_id}/{frame_id}: mean error of the {len(kept)} kept landmark(s) "
+                      f"{report['mean_error_px_kept_landmarks']}; dropped landmarks now at "
+                      f"{report['dropped_errors_px_after_rewrap']} px")
+            else:
+                print(f"Landmark error check {capture_id}/{frame_id}: all {len(errors)} landmark(s) within "
+                      f"{rewrap_error_px:g} px, no rewrap")
+            (output_dir / "landmark_error_filter.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+
         if include_skin and mark_unconfirmed:
             tracker = Ava256LabelTracker(label_tracker_path)
             result = tracker.mark_unconfirmed(capture_id)
@@ -706,6 +804,9 @@ def main() -> int:
     parser.add_argument("--facescape-run-pipeline-path", default=str(DEFAULTS["facescape_run_pipeline_path"]),
                          help="Path to wrap_script_facescape/run_pipeline.py, whose load_skin_vertex_indices()/_compute_skin_pot_entries() "
                               "mesh_utils.build_live_extended_pot() reuses read-only")
+    parser.add_argument("--rewrap-error-px", type=float, default=12.0,
+                         help="After a skin-augmented wrap, drop landmarks whose annotated-vs-wrapped-mesh pixel error "
+                              "exceeds this and rewrap without them (default 12; 0 disables)")
     parser.add_argument("--no-skin", action="store_true", help="Force include_skin=False (manual bootstrap-only rerun)")
     parser.add_argument("--no-face-ray-masking", action="store_true",
                          help="Skip face_ray_masking for the skin-augmented wrap and fall back to the static facescape_mask.txt "
@@ -762,6 +863,7 @@ def main() -> int:
         force=args.force,
         mark_unconfirmed=not args.no_mark_unconfirmed,
         recompute_scale=args.recompute_scale,
+        rewrap_error_px=args.rewrap_error_px if args.rewrap_error_px > 0 else None,
     )
     print(f"Wrapped mesh at {output_path}")
     return 0

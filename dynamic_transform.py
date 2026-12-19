@@ -30,7 +30,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-import trimesh
 
 
 def _bbox_center_extent(verts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -39,6 +38,8 @@ def _bbox_center_extent(verts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 def compute_params(neutral_mesh_path: Path, scan_verts: np.ndarray) -> dict[str, np.ndarray]:
+    import trimesh  # lazy: FaceView's backend imports this module for load_params/untransform only and has no trimesh
+
     neutral_verts = np.asarray(trimesh.load(str(neutral_mesh_path), process=False).vertices, dtype=np.float64)
     neutral_center, neutral_extent = _bbox_center_extent(neutral_verts)
     scan_center, scan_extent = _bbox_center_extent(scan_verts)
@@ -70,6 +71,7 @@ def compute_face_params(neutral_mesh_path: Path, pot_rows: list, keypoints_3d: d
     are compute_params()'s (bbox), as validated."""
     import landmark_map
     import mesh_utils
+    import trimesh
 
     needed = (*BROW_INDICES, CHIN_INDEX, *OUTER_EYE_CORNERS)
     ids = landmark_map.STANDARD_INDEX_TO_KEYPOINT3D_ID

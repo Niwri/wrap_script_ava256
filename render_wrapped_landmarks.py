@@ -40,13 +40,16 @@ sys.path.insert(0, str(SCRIPT_DIR))
 import mesh_utils
 import camera_utils
 import landmark_map
+import landmark_store
 import dynamic_transform
 
 DEFAULT_AVA256_DATA_ROOT = Path("/scratch/thirty/irwinngo/ava-256")
 DEFAULT_AVA256_LANDMARK_ROOT = Path("/scratch/ondemand32/irwinngo/landmarks_ava-256/")
 DEFAULT_AVA256_OUTPUT_ROOT = Path("/scratch/ondemand32/irwinngo/ava_256_output/")
 DEFAULT_OUTPUT_ROOT = Path("/scratch/ondemand32/irwinngo/line_renders_ava256")
-DEFAULT_TEMPLATE_POT_LIVE_PATH = SCRIPT_DIR / "neutral_correspondence_without_eyes_POT_all_live.json"
+import inner_lip_landmarks
+import extra_skin_landmarks
+DEFAULT_TEMPLATE_POT_LIVE_PATH = SCRIPT_DIR / extra_skin_landmarks.live_pot_name(inner_lip_landmarks.live_pot_name("neutral_correspondence_without_eyes_POT_all_live.json"))
 DEFAULT_LANDMARK_LINES_PATH = SCRIPT_DIR / "landmark_lines.npy"
 
 _source_glctx = None
@@ -60,17 +63,10 @@ SKIN_COLOR_BGR = (0, 140, 255)       # orange
 
 
 def load_frame_points(landmark_root: Path, capture_id: str, frame_id: str) -> list[dict]:
-    """Every {group}_<frame_id>.json under landmark_root/<capture_id>/,
-    flattened into one list of point dicts (each carrying its own "index")."""
-    capture_dir = Path(landmark_root) / capture_id
-    points: list[dict] = []
-    for path in sorted(capture_dir.glob(f"*_{frame_id}.json")):
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            continue
-        points.extend(payload.get("points", []))
-    return points
+    """Every landmark group's points for landmark_root/<capture_id>/'s frame, flattened into one list of point
+    dicts (each carrying its own "index"). Read from the capture's landmarks.jsonl (landmark_store.py), falling
+    back to a loose {group}_<frame_id>.json."""
+    return landmark_store.LandmarkStore(landmark_root, capture_id).frame_points(frame_id)
 
 
 def load_wrapped_mesh_world(

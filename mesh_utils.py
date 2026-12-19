@@ -9,6 +9,7 @@ from __future__ import annotations
 import fcntl
 import importlib.util
 import json
+import time
 import zipfile
 from pathlib import Path
 
@@ -77,7 +78,11 @@ def ensure_extracted(actor_dir: Path, subfolder: str, frame_id: str | None = Non
     """
     subfolder_path = Path(actor_dir) / "decoder" / subfolder
     cache_key = (Path(actor_dir), subfolder)
-    if cache_key in _EXTRACTED_THIS_PROCESS:
+    # A capture whose per-frame files were cleaned up after wrapping keeps only its neutral frame's
+    # file, so a frame-less "something is extracted" check (ensure_capture_extracted) passes while
+    # most frames are missing: a frame-specific call must still look for its own file.
+    if cache_key in _EXTRACTED_THIS_PROCESS and (
+            frame_id is None or (subfolder_path / f"{frame_id}.{_EXTRACTION_TARGETS[subfolder][1]}").exists()):
         return subfolder_path
 
     zip_name, ext = _EXTRACTION_TARGETS[subfolder]
@@ -88,10 +93,30 @@ def ensure_extracted(actor_dir: Path, subfolder: str, frame_id: str | None = Non
             return (subfolder_path / f"{frame_id}.{ext}").exists()
         return any(subfolder_path.glob(f"*.{ext}"))
 
-    if _already_extracted():
+    def _truncated() -> bool:
+        """The zip is on disk but fewer of its files are -- an extractall() cut short (e.g. by the
+        file-count quota) leaves a folder that passes the glob check above yet lacks frames."""
+        if not zip_path.exists():
+            return False
+        try:
+            with zipfile.ZipFile(zip_path) as zf:
+                members = sum(1 for n in zf.namelist() if n.endswith(f".{ext}"))
+        except zipfile.BadZipFile:
+            return False
+        return sum(1 for _ in subfolder_path.glob(f"*.{ext}")) < members
+
+    if _already_extracted() and not _truncated():
         _EXTRACTED_THIS_PROCESS.add(cache_key)
         return subfolder_path
 
+    if not zip_path.exists():
+        # Not downloaded yet (captures start with only what ear-top labeling
+        # needs) -- fetch the zip on demand, see ava256_remote.py.
+        import ava256_remote
+        try:
+            ava256_remote.ensure_decoder_file(actor_dir, f"{subfolder}/{zip_name}")
+        except FileNotFoundError as exc:
+            print(f"NOTE: {exc}")
     if not zip_path.exists():
         # Neither the flat file(s) nor the zip exist -- a genuinely missing
         # capture/frame, not an extraction problem. Let the caller's own
@@ -103,10 +128,22 @@ def ensure_extracted(actor_dir: Path, subfolder: str, frame_id: str | None = Non
     with lock_path.open("w") as lock_file:
         fcntl.flock(lock_file, fcntl.LOCK_EX)
         try:
-            if not _already_extracted():
+            if not _already_extracted() or _truncated():
                 print(f"Extracting {zip_path} -> {subfolder_path}/ (first access this capture)")
-                with zipfile.ZipFile(zip_path) as zf:
-                    zf.extractall(subfolder_path)
+                for attempt in range(3):
+                    try:
+                        with zipfile.ZipFile(zip_path) as zf:
+                            zf.extractall(subfolder_path)
+                        break
+                    except (EOFError, OSError, zipfile.BadZipFile) as exc:
+                        # Stale NFS handle / truncated zip: fetch the zip again and retry.
+                        print(f"WARNING: extracting {zip_path} failed ({exc!r}), attempt {attempt + 1}/3")
+                        if attempt == 2:
+                            raise
+                        time.sleep(5 * (attempt + 1))
+                        zip_path.unlink(missing_ok=True)
+                        import ava256_remote
+                        ava256_remote.ensure_decoder_file(actor_dir, f"{subfolder}/{zip_name}")
         finally:
             fcntl.flock(lock_file, fcntl.LOCK_UN)
 
@@ -226,7 +263,10 @@ def pot_row_face_normal(verts_world: np.ndarray, faces: np.ndarray, row: list[fl
 # Ava-256's OWN cache file (never FaceScape's shared one) to avoid mutating
 # a file another pipeline owns as a side effect of running this one.
 
-_LIVE_EXTENDED_POT_CACHE = SCRIPT_DIR / "neutral_correspondence_without_eyes_POT_all_live.json"
+import inner_lip_landmarks  # opt-in (AVA256_INNER_LIP=1) extra rows; its own cache file so the default one is untouched
+import extra_skin_landmarks  # opt-in (AVA256_EXTRA_SKIN=1) extra tracked skin rows, appended last; adds "_xskin" to the cache name
+_LIVE_EXTENDED_POT_CACHE = SCRIPT_DIR / extra_skin_landmarks.live_pot_name(
+    inner_lip_landmarks.live_pot_name("neutral_correspondence_without_eyes_POT_all_live.json"))
 
 # Overridable module-level constant -- portability handoff (same monkeypatch
 # pattern as face_ray_masking_ava256.WRAP_SCRIPT_DIR): run_pipeline.py's
@@ -266,7 +306,12 @@ def build_live_extended_pot(base_pot_path: Path, neutral_mesh_path: Path) -> Pat
             with Path(base_pot_path).open("r", encoding="utf-8") as f:
                 base_len = len(json.load(f))
             # + forehead_shift.EXTRA_SKIN_VERTICES: Ava-256-only rows appended after the shared skin rows
-            need_rebuild = len(existing) != base_len + len(skin_vertex_indices) + len(forehead_shift.EXTRA_SKIN_VERTICES)
+            opt_in_faces = np.asarray(__import__("trimesh").load(str(neutral_mesh_path), process=False).faces, dtype=np.int64)
+            opt_in_rows = ((inner_lip_landmarks.extra_pot_rows(opt_in_faces) if inner_lip_landmarks.enabled() else [])
+                           + (extra_skin_landmarks.extra_pot_rows(opt_in_faces) if extra_skin_landmarks.enabled() else []))
+            need_rebuild = len(existing) != (base_len + len(skin_vertex_indices) + len(forehead_shift.EXTRA_SKIN_VERTICES) + len(opt_in_rows))
+            if not need_rebuild and opt_in_rows:  # same row count but other vertices (a table was edited)
+                need_rebuild = [list(map(float, r)) for r in existing[-len(opt_in_rows):]] != opt_in_rows
         except (json.JSONDecodeError, OSError):
             need_rebuild = True
 
@@ -278,6 +323,10 @@ def build_live_extended_pot(base_pot_path: Path, neutral_mesh_path: Path) -> Pat
         # landmark 106), after the shared ones so Nersemble/FaceScape skin numbering is unchanged.
         neutral_faces = np.asarray(trimesh.load(str(neutral_mesh_path), process=False).faces, dtype=np.int64)
         skin_pot = skin_pot + forehead_shift.extra_pot_rows(neutral_faces)
+        if inner_lip_landmarks.enabled():
+            skin_pot = skin_pot + inner_lip_landmarks.extra_pot_rows(neutral_faces)
+        if extra_skin_landmarks.enabled():  # after the inner-lip rows: no existing row index moves
+            skin_pot = skin_pot + extra_skin_landmarks.extra_pot_rows(neutral_faces)
         combined = base_pot + skin_pot
         lock_path = _LIVE_EXTENDED_POT_CACHE.with_name(_LIVE_EXTENDED_POT_CACHE.name + ".lock")
         with lock_path.open("w") as lock_file:

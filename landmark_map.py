@@ -55,8 +55,10 @@ def used_landmark_indices(num_pot_rows: int) -> list[int]:
     wrap_script/render_landmarks.py's whitelist.json filter -- "only render
     indices that are actually used," not every index that merely isn't
     explicitly excluded."""
+    import inner_lip_landmarks  # opt-in: the old eyelid-line rows are replaced by the lash-line extras
     return sorted(
-        set(STANDARD_INDEX_TO_KEYPOINT3D_ID.keys()) | set(range(NUM_STANDARD_LANDMARKS, num_pot_rows))
+        (set(STANDARD_INDEX_TO_KEYPOINT3D_ID.keys()) | set(range(NUM_STANDARD_LANDMARKS, num_pot_rows)))
+        - inner_lip_landmarks.replaced_standard_indices()
     )
 
 NUM_STANDARD_LANDMARKS = 74  # matches wrap_script/skin_landmarks.py's own constant
@@ -89,3 +91,84 @@ def group_for_standard_index(index: int) -> str | None:
         if index in indices:
             return group
     return None
+
+
+# Ear tops labeled in FaceView's Ava-256 "Neutral frame · ear tops" view: world xyz
+# (same space as keypoints_3d) for index 2 (left) / 9 (right) on the capture's
+# neutral frame, in <landmark_root>/<capture>/ear_tops.json. Used only when present.
+EAR_TOP_INDICES: tuple[int, int] = (2, 9)
+EAR_TOPS_FILE = "ear_tops.json"
+
+
+def load_ear_tops(landmark_root, capture_id: str, neutral_frame_id: str) -> dict[int, list[float]]:
+    """{2: [x, y, z], 9: [...]} for the ear tops saved on this neutral frame; {} if none
+    (no file, unreadable, or saved on a different neutral frame)."""
+    import json
+    from pathlib import Path
+
+    path = Path(landmark_root) / capture_id / EAR_TOPS_FILE
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if payload.get("neutral_frame_id") != neutral_frame_id or payload.get("never_ear"):
+        return {}  # different neutral frame, or confirmed "never ear" (ears covered) in FaceView
+    return {int(p["index"]): [float(p["x"]), float(p["y"]), float(p["z"])]
+            for p in payload.get("points", []) if int(p["index"]) in EAR_TOP_INDICES}
+
+
+def load_ear_top_cameras(landmark_root, capture_id: str, neutral_frame_id: str) -> dict[int, list[str]]:
+    """{2: [camera ids the ear top was clicked in], 9: [...]} for the ear tops saved on this
+    neutral frame; {} if none. Those cameras see the ear top by construction, unlike the
+    geometric selection, whose occlusion rays from the thin ear geometry rarely get out."""
+    import json
+    from pathlib import Path
+
+    path = Path(landmark_root) / capture_id / EAR_TOPS_FILE
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if payload.get("neutral_frame_id") != neutral_frame_id or payload.get("never_ear"):
+        return {}  # different neutral frame, or confirmed "never ear" (ears covered) in FaceView
+    return {int(p["index"]): sorted(p.get("clicks", {}))
+            for p in payload.get("points", []) if int(p["index"]) in EAR_TOP_INDICES}
+
+
+CHIN_INDEX = 50
+
+
+def keypoints_3d_direct_indices() -> frozenset[int]:
+    """Standard indices whose per-frame wrap target (and "annotated" position in the landmark-error
+    check/video) comes straight from keypoints_3d, never from propagation: the eyelid/lip points
+    (propagation drifts on large mouth deformation) and the chin."""
+    import inner_lip_landmarks  # opt-in (AVA256_INNER_LIP=1) extra inner-lip rows, also straight from keypoints_3d
+    return frozenset(AVA256_STANDARD_INDEX_REGION_GROUPS["eyelid_lip"]) | {CHIN_INDEX} | frozenset(inner_lip_landmarks.index_to_keypoint3d_id()) | inner_lip_landmarks.direct_standard_indices()
+
+
+def keypoints_3d_id_for_index(index: int) -> int | None:
+    """keypoints_3d id behind a correspondence row: a standard landmark (STANDARD_INDEX_TO_KEYPOINT3D_ID) or one of the
+    opt-in inner-lip extras (inner_lip_landmarks); None for everything else (skin rows, ear tops, ...)."""
+    kp = STANDARD_INDEX_TO_KEYPOINT3D_ID.get(index)
+    if kp is not None:
+        return kp
+    import inner_lip_landmarks
+    return inner_lip_landmarks.index_to_keypoint3d_id().get(index)
+
+
+def ear_label_status(landmark_root, capture_id: str) -> str:
+    """FaceView's Ava-256 "Ears" category for a capture: "both", "one", "never" (confirmed
+    ears covered) or "none" -- ear tops counted on the capture's current neutral frame."""
+    import json
+    from pathlib import Path
+
+    capture_dir = Path(landmark_root) / capture_id
+    try:
+        payload = json.loads((capture_dir / EAR_TOPS_FILE).read_text(encoding="utf-8"))
+        neutral_frame_id = json.loads((capture_dir / "neutral_frame.json").read_text(encoding="utf-8"))["frame_id"]
+    except (OSError, ValueError, KeyError):
+        return "none"
+    if payload.get("never_ear"):
+        return "never"
+    count = len(load_ear_tops(landmark_root, capture_id, neutral_frame_id))
+    return "both" if count >= 2 else "one" if count == 1 else "none"

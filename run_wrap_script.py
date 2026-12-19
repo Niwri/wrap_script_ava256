@@ -180,6 +180,11 @@ def wrap_mesh(
             print(f"Warning: Wrap license activation failed (exit code {activate_result.returncode}). Trying compute anyway.")
 
     compute_cmd = [str(wrap_cmd), "compute", wrap_project_path]
+    # WrapCmd starts threads for every core of the machine by default; with several wraps at once
+    # that oversubscribes the CPUs badly. WRAP_MAX_THREADS caps each one (as in the Nersemble pipeline).
+    wrap_max_threads = os.getenv("WRAP_MAX_THREADS")
+    if wrap_max_threads:
+        compute_cmd += ["--maxThreads", str(int(wrap_max_threads))]
     compute_result = subprocess.run(compute_cmd, check=False, env=process_env, text=True, capture_output=True)
     compute_output = "\n".join(part for part in [compute_result.stdout, compute_result.stderr] if part).strip()
     if compute_output:
