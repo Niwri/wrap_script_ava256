@@ -375,10 +375,10 @@ def _build_propagated_target_correspondence(
     target_points: list[dict[str, float]] = [{"x": 0.0, "y": 0.0, "z": 0.0} for _ in pot_rows]
     missing_indices: list[int] = []
     extra_kp = inner_lip_landmarks.index_to_keypoint3d_id()  # opt-in inner-lip rows (keypoints_3d every frame, gated on it)
-    drop_rows = {int(x) for x in os.environ.get('AVA256_DROP_ROWS', '185 186 187 196 197 198').replace(',', ' ').split()}   # default: the extra skin rows right above the upper lid (vertices 1427/1432/1458 + mirrors) are left out, they crease the lid; '' = keep all
+    drop_rows = {int(x) for x in os.environ.get('AVA256_DROP_ROWS', '').replace(',', ' ').split()}   # experiment: leave these correspondence rows out of the wrap (e.g. '185 186 187 196 197 198' = skin rows above the lid; fewer lid folds but rougher lids)
     # Default: keypoints 27 / 51 (left / right upper-lash outer ends, vertices 1175 / 2447) and 32 / 56 (vertices 1218 / 2383, ~1 mm from an unpinned neighbour, worst-tracked upper-lash rows) are not wrap targets. They sit ~1 mm from the neighbouring eyelid-corner vertices (right: row 35, kp 59,
     # vertex 2437, kept on purpose) and pin the corner to a noisy target; this folds the upper lid (dihedral ~170-180 deg vs ~100 in production). Row indices stay put (packs unaffected). Set AVA256_DROP_KEYPOINTS= (empty) to disable.
-    drop_kp = {int(x) for x in os.environ.get('AVA256_DROP_KEYPOINTS', '27,32,51,56').replace(',', ' ').split()}
+    drop_kp = {int(x) for x in os.environ.get('AVA256_DROP_KEYPOINTS', '51').replace(',', ' ').split()}
     for idx in range(len(pot_rows)):
         if idx in drop_rows or landmark_map.keypoints_3d_id_for_index(idx) in drop_kp:
             missing_indices.append(idx)
