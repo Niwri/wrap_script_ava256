@@ -34,3 +34,10 @@ Read `trillium/README.md` (in the repo) and `HANDOFF.md` first. This checkout is
 - Mouth is the hardest region for every method (~2.2 px on Multiface, ~2.3 px on Ava); error is mostly tangential sliding of the lip and bounded by the keypoint bias.
 - The Ava L=2 wraps made at Trillium have NOT been benchmarked yet; the benchmark needs the Killarney GPU env (nvdiffrast) and the GT meshes, so run it at Killarney after the wraps are brought back.
 - Do not change the metric definitions or windows between runs: the numbers above are only comparable under the same windows / cameras / masks.
+
+## AllTracker L=2 point tracking (code in `tracking/ava_l2/`, read its README)
+- How the 256 packs in `landmarks_ava-256_alltracker_L3/` were made (Killarney GPU only, never redone at Trillium): `tracking/ava_l2/L3/l3_worker.py` per capture = prep (production rows + 27 extra skin rows 181-207) -> Farneback flow on the front camera (128x128 face crop) -> adaptive frame plan (every 10th frame always tracked, extra frame when accumulated flow >= `L_PX = 2.0` px; comments saying "L=3" are historical) -> AllTracker per camera group (`GROUP = 2`) -> triangulate into the pack with `wrapexp/build_pack_x.py`.
+- AllTracker setting: standard (non-512) model, `Net(seqlen=16)`, `forward_sliding(iters=4)`, input = full 667x1024 frame floored to a multiple of 8 (664x1024), clip = [neutral frame + planned frames]; no fps parameter (temporal spacing comes from the plan). Model code + weights are in `/project/6108553/niwri/trackers` (not in git).
+- Running it: `L3/worker.sbatch` (3 h jobs, `--budget-min 172`) walks `L3/queue.txt`, resumes from the on-disk cache, status in `L3/status/<cap>.json` (`"state": "done"`), 4 singleton chains (`ap_L3*`). Done for all 256 captures on Dec 20. The worker exits with code 3 without CUDA and touches nothing.
+- Multiface uses a re-implementation of the same worker (`benchmark/multiface/alltracker/mf_at_worker.py`); same plan and settings.
+- Keep the plan threshold, group size and AllTracker settings fixed when adding captures, so new packs match the 256 existing ones.
